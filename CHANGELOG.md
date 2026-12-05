@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.16] - 2026-12-05
+
+### Fixed
+
+- Resolved global cloud coverage from the active MSAA depth samples and kept the same far-depth tolerance in the trace and combine for depth-writing skyboxes.
+- Kept depth-clipped tracing for local clouds with Depth Edge Blur to avoid applying whole-cloud lighting at an average depth.
+- Preserved legacy debug-only renderer settings and restored the previous edge mode when the legacy debug overlay is disabled.
+- Detected hardware MSAA compatibility with Physically Based Sky 1.0.18 or newer and retained the Depth Edge Blur fallback for older versions.
+
 ## [1.0.15] - 2026-11-05
 
 ### Fixed

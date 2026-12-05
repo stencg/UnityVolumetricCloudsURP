@@ -21,6 +21,11 @@
             "define": "URP_PBSKY"
         },
         {
+            "name": "com.jiaozi158.unity-physically-based-sky-urp",
+            "expression": "1.0.18",
+            "define": "URP_PBSKY_CLOUD_MSAA"
+        },
+        {
             "name": "cn.unity.physical-light-unit",
             "expression": "0.0.1",
             "define": "URP_PHYSICAL_LIGHT"

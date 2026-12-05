@@ -17,7 +17,7 @@ using UnityEngine.Rendering.RenderGraphModule;
 [DisallowMultipleRendererFeature("Volumetric Clouds URP")]
 [Tooltip("Add this Renderer Feature to support volumetric clouds in URP Volume.")]
 [HelpURL("https://github.com/stencg/UnityVolumetricCloudsURP/tree/main")]
-public class VolumetricCloudsURP : ScriptableRendererFeature
+public class VolumetricCloudsURP : ScriptableRendererFeature, ISerializationCallbackReceiver
 {
     [Header("Setup")]
     [Tooltip("The material of volumetric clouds shader.")]
@@ -32,10 +32,10 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
     [SerializeField] private float resolutionScale = 0.5f;
     [Tooltip("Select the method to use for upscaling volumetric clouds.")]
     [SerializeField] private CloudsUpscaleMode upscaleMode = CloudsUpscaleMode.Bilinear;
-    [Tooltip("Smooths cloud coverage only along opaque/sky boundaries. This is a low-cost approximation for aliased cloud/geometry contours; it can slightly soften small foreground details.")]
-    [SerializeField] private bool depthAwareEdgeFilter = false;
-    [Tooltip("Shows the opaque/sky boundary detected by Depth Aware Edge Filter as a white overlay.")]
-    [SerializeField] private bool depthAwareEdgeFilterDebug = false;
+    [Tooltip("None keeps cloud edges unfiltered. Depth Edge Blur smooths opaque boundaries. Depth Edge Blur Debug shows those boundaries in white. MSAA uses compatible multisampled depth and otherwise applies Depth Edge Blur.")]
+    [SerializeField] private CloudOcclusionEdgeMode cloudOcclusionEdges = (CloudOcclusionEdgeMode)(-1);
+    [SerializeField, HideInInspector] private bool depthAwareEdgeFilter;
+    [SerializeField, HideInInspector] private bool depthAwareEdgeFilterDebug;
 
     [Header("Lighting")]
     [Tooltip("Specifies the volumetric clouds ambient lighting source. Static uses RenderSettings.ambientProbe, including the probe published by Physically Based Sky URP. Dynamic uses a fast 16x16 cubemap and requires the VC_AMBIENT scripting define; otherwise Static is used.")]
@@ -157,8 +157,44 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
     /// </summary>
     public bool DepthAwareEdgeFilter
     {
-        get { return depthAwareEdgeFilter; }
-        set { depthAwareEdgeFilter = value; }
+        get { return cloudOcclusionEdges == CloudOcclusionEdgeMode.DepthEdgeBlur || DepthAwareEdgeFilterDebug; }
+        set
+        {
+            if (!value) CloudOcclusionEdges = CloudOcclusionEdgeMode.None;
+            else if (!DepthAwareEdgeFilterDebug) CloudOcclusionEdges = CloudOcclusionEdgeMode.DepthEdgeBlur;
+        }
+    }
+
+    public CloudOcclusionEdgeMode CloudOcclusionEdges
+    {
+        get { return cloudOcclusionEdges; }
+        set { cloudOcclusionEdges = value; }
+    }
+
+    public enum CloudOcclusionEdgeMode
+    {
+        None = 0,
+        [InspectorName("Depth Edge Blur")] DepthEdgeBlur = 1,
+        [InspectorName("Depth Edge Blur Debug")] DepthEdgeBlurDebug = 3,
+        [InspectorName("MSAA")] MSAA = 2
+    }
+
+    void ISerializationCallbackReceiver.OnBeforeSerialize() { }
+
+    void ISerializationCallbackReceiver.OnAfterDeserialize()
+    {
+        MigrateOcclusionEdges();
+    }
+
+    private void MigrateOcclusionEdges()
+    {
+        // A missing selector distinguishes the two legacy checkboxes from an explicit None.
+        if ((int)cloudOcclusionEdges == -1)
+            cloudOcclusionEdges = depthAwareEdgeFilter ? CloudOcclusionEdgeMode.DepthEdgeBlur : CloudOcclusionEdgeMode.None;
+        if (depthAwareEdgeFilterDebug && cloudOcclusionEdges == CloudOcclusionEdgeMode.DepthEdgeBlur)
+            cloudOcclusionEdges = CloudOcclusionEdgeMode.DepthEdgeBlurDebug;
+        depthAwareEdgeFilterDebug = false;
+        depthAwareEdgeFilter = false;
     }
 
     /// <summary>
@@ -166,8 +202,12 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
     /// </summary>
     public bool DepthAwareEdgeFilterDebug
     {
-        get { return depthAwareEdgeFilterDebug; }
-        set { depthAwareEdgeFilterDebug = value; }
+        get { return cloudOcclusionEdges == CloudOcclusionEdgeMode.DepthEdgeBlurDebug; }
+        set
+        {
+            if (value) CloudOcclusionEdges = CloudOcclusionEdgeMode.DepthEdgeBlurDebug;
+            else if (DepthAwareEdgeFilterDebug) CloudOcclusionEdges = CloudOcclusionEdgeMode.DepthEdgeBlur;
+        }
     }
 
     /// <summary>
@@ -235,6 +275,7 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
 
     public override void Create()
     {
+        MigrateOcclusionEdges();
         DisposeResources();
 
         // Check if the volumetric clouds material uses the correct shader.
@@ -386,8 +427,7 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             volumetricCloudsPass.colorAdjustments = colorAdjustments;
             volumetricCloudsPass.dynamicAmbientProbe = dynamicAmbientProbe;
             volumetricCloudsPass.trackStaticAmbientProbe = trackStaticAmbientProbe;
-            volumetricCloudsPass.depthAwareEdgeFilter = depthAwareEdgeFilter;
-            volumetricCloudsPass.depthAwareEdgeFilterDebug = depthAwareEdgeFilterDebug;
+            volumetricCloudsPass.cloudOcclusionEdges = cloudOcclusionEdges;
             volumetricCloudsPass.resetWindOnStart = resetOnStart;
             volumetricCloudsPass.outputDepth = depthTexture || outputDepth; // Implicitly enable clouds depth when we need to output to scene depth
             volumetricCloudsPass.outputToSceneDepth = depthTexture;
@@ -478,6 +518,13 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
     public class VolumetricCloudsPass : ScriptableRenderPass
     {
         private const int combinePass = 1;
+        private const string msaaCombinePassName = "Volumetric Clouds - Combine with MSAA";
+        private const string physicallyBasedSkyMsaaCombinePassName = "Volumetric Clouds - Combine with PBSky Scattering and MSAA";
+        private const string msaaCombineRenderGraphPassName = "Volumetric Clouds: Combine with MSAA Depth";
+        private const string physicallyBasedSkyMsaaCombineRenderGraphPassName = "Volumetric Clouds: Combine with PBSky Scattering and MSAA Depth";
+        private static readonly ProfilingSampler msaaCombineProfilingSampler = new(msaaCombineRenderGraphPassName);
+        private static readonly ProfilingSampler physicallyBasedSkyMsaaCombineProfilingSampler = new(physicallyBasedSkyMsaaCombineRenderGraphPassName);
+        private readonly int msaaCombinePass;
         private const string physicallyBasedSkyCombinePassName = "Volumetric Clouds - Combine with PBSky Scattering";
         private const string traceRenderGraphPassName = "Volumetric Clouds: Trace";
         private const string temporalRenderGraphPassName = "Volumetric Clouds: Temporal Accumulation";
@@ -500,8 +547,7 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
     #endif
         public float resolutionScale;
         public CloudsUpscaleMode upscaleMode;
-        public bool depthAwareEdgeFilter;
-        public bool depthAwareEdgeFilterDebug;
+        public CloudOcclusionEdgeMode cloudOcclusionEdges;
         public bool dynamicAmbientProbe;
         public bool trackStaticAmbientProbe;
         public bool resetWindOnStart;
@@ -522,8 +568,11 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
 #if URP_PBSKY
         private readonly Material physicallyBasedSkyCombineMaterial;
         private readonly int physicallyBasedSkyCombinePass = -1;
+        private readonly int physicallyBasedSkyMsaaCombinePass = -1;
 #endif
         private readonly LocalKeyword perceptualBlendingKeyword;
+        private readonly LocalKeyword msaaTraceKeyword;
+        private readonly LocalKeyword internalCloudDepthKeyword;
         private static bool missingOpaqueTextureLogged;
 
 #if VC_DENOISE
@@ -657,6 +706,8 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
         private const string physicallyBasedSun = "_PHYSICALLY_BASED_SUN";
         private const string perceptualBlending = "_PERCEPTUAL_BLENDING";
         private const string depthAwareCloudEdgeFilterKeyword = "_DEPTH_AWARE_CLOUD_EDGE_FILTER";
+        private const string msaaTrace = "_CLOUDS_MSAA_TRACE";
+        private const string internalCloudDepth = "_CLOUDS_INTERNAL_DEPTH";
         private const string depthAwareCloudEdgeFilterDebugKeyword = "_DEPTH_AWARE_CLOUD_EDGE_FILTER_DEBUG";
 
         private const string _CameraDepthTexture = "_CameraDepthTexture";
@@ -669,6 +720,8 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
         private const string _VolumetricCloudsLightingTexture = "_VolumetricCloudsLightingTexture"; // Same as "_VolumetricCloudsColorTexture"
         private const string _CameraTempDepthTexture = "_CameraTempDepthTexture";
         private static readonly int depthAwareCloudEdgeFilterWidth = Shader.PropertyToID("_DepthAwareCloudEdgeFilterWidth");
+        private static readonly int internalDepthTexture = Shader.PropertyToID("_CloudInternalDepthTexture");
+        private static readonly int traceParameters = Shader.PropertyToID("_CloudTraceParameters");
 
         private static readonly Vector4 m_ScaleBias = new Vector4(1.0f, 1.0f, 0.0f, 0.0f);
 
@@ -734,12 +787,6 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
 
             if (sunAttenuation) { cloudsMaterial.EnableKeyword(physicallyBasedSun); }
             else { cloudsMaterial.DisableKeyword(physicallyBasedSun); }
-
-            if (depthAwareEdgeFilter || depthAwareEdgeFilterDebug) { cloudsMaterial.EnableKeyword(depthAwareCloudEdgeFilterKeyword); }
-            else { cloudsMaterial.DisableKeyword(depthAwareCloudEdgeFilterKeyword); }
-
-            if (depthAwareEdgeFilterDebug) { cloudsMaterial.EnableKeyword(depthAwareCloudEdgeFilterDebugKeyword); }
-            else { cloudsMaterial.DisableKeyword(depthAwareCloudEdgeFilterDebugKeyword); }
 
             cloudsMaterial.SetFloat(numPrimarySteps, cloudsVolume.numPrimarySteps.value);
             cloudsMaterial.SetFloat(numLightSteps, cloudsVolume.numLightSteps.value);
@@ -1058,10 +1105,14 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             {
                 physicallyBasedSkyCombineMaterial = CoreUtils.CreateEngineMaterial(physicallyBasedSkyShader);
                 physicallyBasedSkyCombinePass = physicallyBasedSkyCombineMaterial.FindPass(physicallyBasedSkyCombinePassName);
+                physicallyBasedSkyMsaaCombinePass = physicallyBasedSkyCombineMaterial.FindPass(physicallyBasedSkyMsaaCombinePassName);
             }
 #endif
             resolutionScale = resolution;
             perceptualBlendingKeyword = new LocalKeyword(material.shader, perceptualBlending);
+            msaaTraceKeyword = new LocalKeyword(material.shader, msaaTrace);
+            internalCloudDepthKeyword = new LocalKeyword(material.shader, internalCloudDepth);
+            msaaCombinePass = material.FindPass(msaaCombinePassName);
         }
 
 #if UNITY_6000_0_OR_NEWER
@@ -1082,6 +1133,11 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
         }
 
         private class CloudRasterData
+        {
+            internal CloudRasterBindings bindings;
+        }
+
+        private struct CloudRasterBindings
         {
             internal Material material;
             internal TextureHandle source;
@@ -1107,6 +1163,12 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             internal Vector4 cloudSunColor;
             internal Vector4 screenResolution;
             internal bool setCloudSun;
+            internal Vector4 traceParameters;
+            internal bool writeInternalDepth;
+            internal LocalKeyword internalDepthKeyword;
+            internal LocalKeyword msaaTraceKeyword;
+            internal bool useMsaa;
+            internal TextureHandle internalDepth;
 #if VC_DENOISE
             internal bool setHistoryValid;
             internal bool historyValid;
@@ -1116,13 +1178,17 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
 #endif
         }
 
-        private static void DrawCloudRaster(CloudRasterData data, RasterGraphContext context)
+        private static void DrawCloudRaster(CloudRasterData passData, RasterGraphContext context)
         {
+            ref CloudRasterBindings data = ref passData.bindings;
             RasterCommandBuffer cmd = context.cmd;
             if (data.setCloudSun)
             {
                 data.material.SetVector(cloudSunDirectionID, data.cloudSunDirection);
                 data.material.SetVector(cloudSunColorID, data.cloudSunColor);
+                cmd.SetGlobalVector(traceParameters, data.traceParameters);
+                cmd.SetKeyword(data.material, data.internalDepthKeyword, data.writeInternalDepth);
+                cmd.SetKeyword(data.material, data.msaaTraceKeyword, data.useMsaa);
             }
             if (data.screenResolution.x > 0.0f)
                 cmd.SetGlobalVector(screenResolution, data.screenResolution);
@@ -1132,6 +1198,8 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             if (data.setHistoryValid)
                 cmd.SetGlobalFloat(volumetricCloudsHistoryValid, data.historyValid ? 1.0f : 0.0f);
 #endif
+            if (data.internalDepth.IsValid())
+                cmd.SetGlobalTexture(internalDepthTexture, data.internalDepth);
             if (data.namedTexture.IsValid())
                 cmd.SetGlobalTexture(data.namedTextureId, data.namedTexture);
             if (data.secondNamedTexture.IsValid())
@@ -1198,6 +1266,18 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             return source;
         }
 
+        private static bool HasMultisampledAttachments(RenderGraph graph, UniversalResourceData resources)
+        {
+            if (UniversalRenderPipeline.asset == null || UniversalRenderPipeline.asset.msaaSampleCount <= 1 ||
+                !resources.activeColorTexture.IsValid() || !resources.activeDepthTexture.IsValid())
+                return false;
+
+            RenderTargetInfo color = graph.GetRenderTargetInfo(resources.activeColorTexture);
+            RenderTargetInfo depth = graph.GetRenderTargetInfo(resources.activeDepthTexture);
+            return color.msaaSamples > 1 && color.msaaSamples == depth.msaaSamples &&
+                color.width == depth.width && color.height == depth.height && color.volumeDepth == depth.volumeDepth;
+        }
+
         // This is where the renderGraph handle can be accessed.
         // Each ScriptableRenderPass can use the RenderGraph handle to add multiple render passes to the render graph
         public override void RecordRenderGraph(RenderGraph renderGraph, ContextContainer frameData)
@@ -1239,6 +1319,58 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
                 ? UniversalRenderer.CreateRenderGraphTexture(renderGraph, cloudDepthDesc, _VolumetricCloudsDepthTexture, false, FilterMode.Point, TextureWrapMode.Clamp)
                 : TextureHandle.nullHandle;
 #endif
+            Vector4 screen = new Vector4(fullDesc.width, fullDesc.height, 1.0f / fullDesc.width, 1.0f / fullDesc.height);
+            Material combineMaterial = cloudsMaterial;
+            int combineShaderPass = combinePass;
+            int selectedMsaaPass = msaaCombinePass;
+#if URP_PBSKY
+            CloudSkyResources physicallyBasedSkyResources = CloudSkyBridge.ReadResources(frameData);
+            bool hasRequiredScatteringResources = !hasPhysicallyBasedScattering ||
+                (physicallyBasedSkyResources.airSingleScattering.IsValid() &&
+                physicallyBasedSkyResources.aerosolSingleScattering.IsValid() &&
+                physicallyBasedSkyResources.multipleScattering.IsValid());
+            bool usePhysicallyBasedSkyCombine = hasAtmosphericScattering &&
+                physicallyBasedSkyCombineMaterial != null &&
+                physicallyBasedSkyCombinePass >= 0 &&
+                hasRequiredScatteringResources;
+            if (usePhysicallyBasedSkyCombine)
+            {
+                combineMaterial = physicallyBasedSkyCombineMaterial;
+                combineShaderPass = physicallyBasedSkyCombinePass;
+                selectedMsaaPass = physicallyBasedSkyMsaaCombinePass;
+                CoreUtils.SetKeyword(combineMaterial, lowResClouds, cloudsMaterial.IsKeywordEnabled(lowResClouds));
+                CoreUtils.SetKeyword(combineMaterial, outputCloudsDepth, cloudsMaterial.IsKeywordEnabled(outputCloudsDepth));
+                combineMaterial.SetFloat(depthAwareCloudEdgeFilterWidth, cloudsMaterial.GetFloat(depthAwareCloudEdgeFilterWidth));
+            }
+            else if (hasAtmosphericScattering && !missingPhysicallyBasedSkyCombinePassLogged)
+            {
+                Debug.LogWarning($"Volumetric Clouds URP: PBSky shader pass '{physicallyBasedSkyCombinePassName}' or its frame resources are unavailable. Atmospheric scattering and fog will not affect volumetric clouds; using the standard combine pass instead.");
+                missingPhysicallyBasedSkyCombinePassLogged = true;
+            }
+#endif
+            bool selectedPhysicallyBasedSkyCombine = combineMaterial != cloudsMaterial;
+            bool useMsaa = cloudOcclusionEdges == CloudOcclusionEdgeMode.MSAA && selectedMsaaPass >= 0 &&
+                HasMultisampledAttachments(renderGraph, resources);
+            if (useMsaa)
+                combineShaderPass = selectedMsaaPass;
+            bool blurEdges = cloudOcclusionEdges != CloudOcclusionEdgeMode.None && !useMsaa;
+            CoreUtils.SetKeyword(combineMaterial, depthAwareCloudEdgeFilterKeyword, blurEdges);
+            CoreUtils.SetKeyword(combineMaterial, depthAwareCloudEdgeFilterDebugKeyword, cloudOcclusionEdges == CloudOcclusionEdgeMode.DepthEdgeBlurDebug);
+
+            bool local = cloudsMaterial.IsKeywordEnabled(localClouds);
+            if (useMsaa && selectedPhysicallyBasedSkyCombine)
+                CoreUtils.SetKeyword(combineMaterial, localClouds, local);
+
+            bool writeInternalDepth = local && useMsaa;
+            TextureHandle traceDepth = TextureHandle.nullHandle;
+            if (writeInternalDepth)
+            {
+                var internalDepthDesc = lowDesc;
+                if (SystemInfo.IsFormatSupported(GraphicsFormat.R16_SFloat, GraphicsFormatUsage.Render))
+                    internalDepthDesc.graphicsFormat = GraphicsFormat.R16_SFloat;
+                traceDepth = UniversalRenderer.CreateRenderGraphTexture(renderGraph, internalDepthDesc, "_CloudTraceDepth", false, FilterMode.Point, TextureWrapMode.Clamp);
+            }
+
             bool perceptual = cloudsVolume.perceptualBlending.value > 0.0f;
             TextureHandle traceSource = TextureHandle.nullHandle;
             if (perceptual)
@@ -1255,8 +1387,10 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
                 }
             }
 
-            using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(traceRenderGraphPassName, out var data, traceProfilingSampler))
+            using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(traceRenderGraphPassName, out var passData, traceProfilingSampler))
             {
+                ref CloudRasterBindings data = ref passData.bindings;
+                data = default;
                 data.material = cloudsMaterial;
                 data.source = traceSource;
                 data.namedTexture = resources.cameraDepthTexture;
@@ -1268,15 +1402,26 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
                 data.setCloudSun = true;
                 data.cloudSunDirection = lightPosition;
                 data.cloudSunColor = lightColor;
+                data.traceParameters = new Vector4(lowDesc.width, lowDesc.height, 0, 0);
+                data.internalDepthKeyword = internalCloudDepthKeyword;
+                data.msaaTraceKeyword = msaaTraceKeyword;
+                data.writeInternalDepth = writeInternalDepth;
+                data.useMsaa = useMsaa;
                 builder.AllowGlobalStateModification(true);
                 builder.UseTexture(resources.cameraDepthTexture, AccessFlags.Read);
                 if (traceSource.IsValid())
                     builder.UseTexture(traceSource, AccessFlags.Read);
                 builder.SetRenderAttachment(cloud, 0, AccessFlags.WriteAll);
+                int internalDepthIndex = 1;
 #if VC_DEPTH
                 if (writeCloudDepth)
+                {
                     builder.SetRenderAttachment(cloudDepth, 1, AccessFlags.WriteAll);
+                    internalDepthIndex++;
+                }
 #endif
+                if (writeInternalDepth)
+                    builder.SetRenderAttachment(traceDepth, internalDepthIndex, AccessFlags.WriteAll);
                 builder.SetRenderFunc(static (CloudRasterData d, RasterGraphContext c) => DrawCloudRaster(d, c));
             }
 
@@ -1296,8 +1441,10 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
                 bool historyValid = history.valid && consecutiveRender && !reallocA && !reallocB && !resetHistory;
                 TextureHandle historyRead = renderGraph.ImportTexture(history.ReadTexture);
                 TextureHandle historyWrite = renderGraph.ImportTexture(history.WriteTexture);
-                using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(temporalRenderGraphPassName, out var data, temporalProfilingSampler))
+                using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(temporalRenderGraphPassName, out var passData, temporalProfilingSampler))
                 {
+                    ref CloudRasterBindings data = ref passData.bindings;
+                    data = default;
                     data.material = cloudsMaterial;
                     data.source = cloud;
                     data.pass = 3;
@@ -1319,40 +1466,17 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             }
 #endif
 
-            Vector4 screen = new Vector4(fullDesc.width, fullDesc.height, 1.0f / fullDesc.width, 1.0f / fullDesc.height);
-            Material combineMaterial = cloudsMaterial;
-            int combineShaderPass = combinePass;
-#if URP_PBSKY
-            CloudSkyResources physicallyBasedSkyResources = CloudSkyBridge.ReadResources(frameData);
-            bool hasRequiredScatteringResources = !hasPhysicallyBasedScattering ||
-                (physicallyBasedSkyResources.airSingleScattering.IsValid() &&
-                physicallyBasedSkyResources.aerosolSingleScattering.IsValid() &&
-                physicallyBasedSkyResources.multipleScattering.IsValid());
-            bool usePhysicallyBasedSkyCombine = hasAtmosphericScattering &&
-                physicallyBasedSkyCombineMaterial != null &&
-                physicallyBasedSkyCombinePass >= 0 &&
-                hasRequiredScatteringResources;
-            if (usePhysicallyBasedSkyCombine)
-            {
-                combineMaterial = physicallyBasedSkyCombineMaterial;
-                combineShaderPass = physicallyBasedSkyCombinePass;
-                CoreUtils.SetKeyword(combineMaterial, lowResClouds, cloudsMaterial.IsKeywordEnabled(lowResClouds));
-                CoreUtils.SetKeyword(combineMaterial, outputCloudsDepth, cloudsMaterial.IsKeywordEnabled(outputCloudsDepth));
-                CoreUtils.SetKeyword(combineMaterial, depthAwareCloudEdgeFilterKeyword, cloudsMaterial.IsKeywordEnabled(depthAwareCloudEdgeFilterKeyword));
-                CoreUtils.SetKeyword(combineMaterial, depthAwareCloudEdgeFilterDebugKeyword, cloudsMaterial.IsKeywordEnabled(depthAwareCloudEdgeFilterDebugKeyword));
-                combineMaterial.SetFloat(depthAwareCloudEdgeFilterWidth, cloudsMaterial.GetFloat(depthAwareCloudEdgeFilterWidth));
-            }
-            else if (hasAtmosphericScattering && !missingPhysicallyBasedSkyCombinePassLogged)
-            {
-                Debug.LogWarning($"Volumetric Clouds URP: PBSky shader pass '{physicallyBasedSkyCombinePassName}' or its frame resources are unavailable. Atmospheric scattering and fog will not affect volumetric clouds; using the standard combine pass instead.");
-                missingPhysicallyBasedSkyCombinePassLogged = true;
-            }
-#endif
-            bool selectedPhysicallyBasedSkyCombine = combineMaterial != cloudsMaterial;
             string selectedCombineRenderGraphPassName = selectedPhysicallyBasedSkyCombine ? physicallyBasedSkyCombineRenderGraphPassName : combineRenderGraphPassName;
             ProfilingSampler selectedCombineProfilingSampler = selectedPhysicallyBasedSkyCombine ? physicallyBasedSkyCombineProfilingSampler : combineProfilingSampler;
-            using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(selectedCombineRenderGraphPassName, out var data, selectedCombineProfilingSampler))
+            if (useMsaa)
             {
+                selectedCombineRenderGraphPassName = selectedPhysicallyBasedSkyCombine ? physicallyBasedSkyMsaaCombineRenderGraphPassName : msaaCombineRenderGraphPassName;
+                selectedCombineProfilingSampler = selectedPhysicallyBasedSkyCombine ? physicallyBasedSkyMsaaCombineProfilingSampler : msaaCombineProfilingSampler;
+            }
+            using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(selectedCombineRenderGraphPassName, out var passData, selectedCombineProfilingSampler))
+            {
+                ref CloudRasterBindings data = ref passData.bindings;
+                data = default;
                 data.material = combineMaterial;
                 data.source = finalCloud;
                 data.pass = combineShaderPass;
@@ -1395,6 +1519,15 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
                 builder.UseAllGlobalTextures(true);
                 // Fixed-function blending loads the attachment; the shader does not sample it.
                 builder.SetRenderAttachment(resources.activeColorTexture, 0, AccessFlags.Write);
+                if (useMsaa)
+                {
+                    builder.SetRenderAttachmentDepth(resources.activeDepthTexture, AccessFlags.Read);
+                    if (local)
+                    {
+                        data.internalDepth = traceDepth;
+                        builder.UseTexture(traceDepth, AccessFlags.Read);
+                    }
+                }
                 builder.SetGlobalTextureAfterPass(finalCloud, volumetricCloudsColorTexture);
                 builder.SetGlobalTextureAfterPass(finalCloud, volumetricCloudsLightingTexture);
 #if VC_DEPTH
@@ -1410,8 +1543,10 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
             {
                 RenderTextureDescriptor tempDesc = CloudDescriptor(cameraData.cameraTargetDescriptor, RenderTextureFormat.RFloat, 1.0f);
                 TextureHandle tempDepth = UniversalRenderer.CreateRenderGraphTexture(renderGraph, tempDesc, _CameraTempDepthTexture, false, FilterMode.Point, TextureWrapMode.Clamp);
-                using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(copyDepthRenderGraphPassName, out var data, copyDepthProfilingSampler))
+                using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(copyDepthRenderGraphPassName, out var passData, copyDepthProfilingSampler))
                 {
+                    ref CloudRasterBindings data = ref passData.bindings;
+                    data = default;
                     data.source = resources.cameraDepthTexture;
                     data.copyTexture = true;
                     builder.UseTexture(resources.cameraDepthTexture, AccessFlags.Read);
@@ -1419,8 +1554,10 @@ public class VolumetricCloudsURP : ScriptableRendererFeature
                     builder.SetRenderFunc(static (CloudRasterData d, RasterGraphContext c) => DrawCloudRaster(d, c));
                 }
                 TextureDesc depthDesc = renderGraph.GetTextureDesc(resources.cameraDepthTexture);
-                using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(updateDepthRenderGraphPassName, out var data, updateDepthProfilingSampler))
+                using (var builder = renderGraph.AddRasterRenderPass<CloudRasterData>(updateDepthRenderGraphPassName, out var passData, updateDepthProfilingSampler))
                 {
+                    ref CloudRasterBindings data = ref passData.bindings;
+                    data = default;
                     data.material = cloudsMaterial;
                     data.source = tempDepth;
                     data.pass = 6;

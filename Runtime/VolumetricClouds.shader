@@ -101,6 +101,8 @@ Shader "Hidden/Sky/VolumetricClouds"
             #pragma multi_compile_local_fragment _ _CLOUDS_AMBIENT_PROBE
             #pragma multi_compile_local_fragment _ _LOCAL_VOLUMETRIC_CLOUDS
             #pragma multi_compile_local_fragment _ _OUTPUT_CLOUDS_DEPTH
+            #pragma multi_compile_local_fragment _ _CLOUDS_INTERNAL_DEPTH
+            #pragma multi_compile_local_fragment _ _CLOUDS_MSAA_TRACE
             #pragma multi_compile_local_fragment _ _PHYSICALLY_BASED_SUN
             #pragma multi_compile_local_fragment _ _PERCEPTUAL_BLENDING
 
@@ -108,11 +110,53 @@ Shader "Hidden/Sky/VolumetricClouds"
 
             #define RAW_FAR_CLIP_THRESHOLD 1e-6
             
-        #if defined(_OUTPUT_CLOUDS_DEPTH)
-            void frag(Varyings input, out half4 cloudsColor : SV_Target0, out float cloudsDepth : SV_Target1)
-        #else
-            void frag(Varyings input, out half4 cloudsColor : SV_Target)
+            float4 _CloudTraceParameters;
+
+        #if defined(_CLOUDS_MSAA_TRACE)
+            float FarthestCloudFootprintDepth(float2 uv, float centerDepth)
+            {
+                if (abs(centerDepth - UNITY_RAW_FAR_CLIP_VALUE) <= RAW_FAR_CLIP_THRESHOLD)
+                    return centerDepth;
+
+                float2 cloudSize = _CloudTraceParameters.xy;
+                float2 sceneSize = _CameraDepthTexture_TexelSize.zw;
+                float2 pixel = floor(uv * cloudSize);
+                float2 ratio = sceneSize / cloudSize;
+                int2 first = max(0, int2(floor(pixel * ratio)));
+                int2 last = min(int2(sceneSize), int2(ceil((pixel + 1.0) * ratio)));
+                float depth = centerDepth;
+                [loop]
+                for (int y = first.y; y < last.y; y++)
+                {
+                    [loop]
+                    for (int x = first.x; x < last.x; x++)
+                    {
+                        float sampleDepth = LoadSceneDepth(uint2(x, y));
+                    #if UNITY_REVERSED_Z
+                        depth = min(depth, sampleDepth);
+                    #else
+                        depth = max(depth, sampleDepth);
+                    #endif
+                        if (abs(depth - UNITY_RAW_FAR_CLIP_VALUE) <= RAW_FAR_CLIP_THRESHOLD)
+                            return depth;
+                    }
+                }
+                return depth;
+            }
         #endif
+
+            void frag(Varyings input, out half4 cloudsColor : SV_Target0
+            #if defined(_OUTPUT_CLOUDS_DEPTH)
+                , out float cloudsDepth : SV_Target1
+            #endif
+            #if defined(_CLOUDS_INTERNAL_DEPTH)
+                #if defined(_OUTPUT_CLOUDS_DEPTH)
+                , out float internalDepth : SV_Target2
+                #else
+                , out float internalDepth : SV_Target1
+                #endif
+            #endif
+            )
             {
                 UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
                 float2 screenUV = input.texcoord;
@@ -122,8 +166,16 @@ Shader "Hidden/Sky/VolumetricClouds"
                 cloudsDepth = UNITY_RAW_FAR_CLIP_VALUE;
             #endif
 
+            #if defined(_CLOUDS_INTERNAL_DEPTH)
+                internalDepth = 0.0;
+            #endif
+
                 // If the current pixel is sky
                 float depth = SAMPLE_TEXTURE2D_X_LOD(_CameraDepthTexture, s_point_clamp_sampler, screenUV, 0).r;
+
+            #if defined(_CLOUDS_MSAA_TRACE)
+                depth = FarthestCloudFootprintDepth(screenUV, depth);
+            #endif
 
                 // It seems that some developers use shader graph to create the skybox, but cannot disable depth write due to Unity (shader graph) issue
                 // For better compatibility with different skybox shaders, we add a depth comparision threshold
@@ -153,6 +205,10 @@ Shader "Hidden/Sky/VolumetricClouds"
                     return;
 
                 cloudsColor = half4(result.scattering.xyz, result.transmittance);
+
+            #if defined(_CLOUDS_INTERNAL_DEPTH)
+                internalDepth = result.meanDistance * dot(invViewDirWS, -UNITY_MATRIX_V[2].xyz) * (1.0 / 1024.0);
+            #endif
 
                 // Perceptual Blending
             #if defined(_PERCEPTUAL_BLENDING)
@@ -651,5 +707,51 @@ Shader "Hidden/Sky/VolumetricClouds"
             }
             ENDHLSL
         }
+        Pass
+        {
+            Name "Volumetric Clouds - Combine with MSAA"
+            Tags { "LightMode" = "Volumetric Clouds" }
+
+            ZTest LEqual
+            ZWrite Off
+            Blend One SrcAlpha, Zero One
+
+            HLSLPROGRAM
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/Core.hlsl"
+            #include "Packages/com.unity.render-pipelines.core/Runtime/Utilities/Blit.hlsl"
+            #include "Packages/com.unity.render-pipelines.universal/ShaderLibrary/DeclareDepthTexture.hlsl"
+
+            #pragma vertex VertCloudOcclusion
+            #pragma fragment frag
+            #pragma target 3.5
+            #pragma multi_compile_local_fragment _ _LOCAL_VOLUMETRIC_CLOUDS
+            #pragma multi_compile_local_fragment _ _LOW_RESOLUTION_CLOUDS
+
+            TEXTURE2D_X(_VolumetricCloudsLightingTexture);
+            float4 _VolumetricCloudsLightingTexture_TexelSize;
+            SAMPLER(s_linear_clamp_sampler);
+            #include "./VolumetricCloudsUpscale.hlsl"
+            #include "./VolumetricCloudsOcclusion.hlsl"
+
+            half4 frag(Varyings input
+            #if defined(_LOCAL_VOLUMETRIC_CLOUDS)
+                , out float depth : SV_Depth
+            #endif
+            ) : SV_Target
+            {
+                UNITY_SETUP_STEREO_EYE_INDEX_POST_VERTEX(input);
+                float2 uv = input.texcoord;
+            #if defined(_LOCAL_VOLUMETRIC_CLOUDS)
+                depth = CloudOcclusionDepth(uv);
+            #endif
+            #ifdef _LOW_RESOLUTION_CLOUDS
+                return BilateralUpscale(uv);
+            #else
+                return SAMPLE_TEXTURE2D_X_LOD(_VolumetricCloudsLightingTexture, s_linear_clamp_sampler, uv, 0);
+            #endif
+            }
+            ENDHLSL
+        }
+
     }
 }

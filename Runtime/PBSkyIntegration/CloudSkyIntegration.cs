@@ -1,6 +1,10 @@
 using UnityEngine;
 using UnityEngine.Rendering;
 using UnityEngine.Rendering.RenderGraphModule;
+using UnityEngine.Scripting;
+
+// The optional bridge registers through Unity startup without a scene reference.
+[assembly: AlwaysLinkAssembly]
 
 /// <summary>Connects clouds to PBSky only when both packages are installed.</summary>
 public static class CloudSkyIntegration

@@ -87,6 +87,10 @@ Reminders
 - To render volumetric clouds shadows, it will override the cookie in the main directional light.
 - To customize the **planet radius and center** for volumetric clouds, install [Physically Based Sky](https://github.com/stencg/UnityPhysicallyBasedSkyURP) via the package manager.
  
+Cloud Occlusion Edges
+---------------------
+**None** keeps cloud edges unfiltered. **Depth Edge Blur** smooths cloud coverage along opaque-to-sky boundaries. **Depth Edge Blur Debug** adds a white overlay at the detected edges. **MSAA** uses the camera's multisampled depth for standard clouds and PBSky. If the attachments or combine pass are incompatible, it uses ordinary Depth Edge Blur. Local-cloud MSAA uses private depth independently of the public cloud-depth output.
+
 Scripting Define Symbols
 ------------
 Some features are gated behind C# preprocessor defines. Add the ones you want to
@@ -98,8 +102,8 @@ Some features are gated behind C# preprocessor defines. Add the ones you want to
 | Define | Default | Description |
 | --- | --- | --- |
 | `VC_SHADOWS` | Off | Enables the **VolumetricCloudsShadowsPass**, which bakes volumetric cloud shadows into the main directional light's cookie so clouds cast shadows onto the scene. Requires **Light Cookies** to be enabled in the active URP asset (the cookie of the main directional light is overridden). |
-| `VC_DENOISE` | Off | Enables **temporal reprojection denoising** for single-sample cloud lighting and transmittance before they are combined with camera color. When active and `Denoise Clouds` is enabled, it uses per-camera ping-pong history for a smoother, more stable result at low resolution scales. |
-| `VC_DEPTH` | Off | Enables **depth** handling: reading the camera depth texture, outputting the clouds average depth to the global `_VolumetricCloudsDepthTexture`, and (when *Output To Scene Depth* is on) writing the clouds depth back into `_CameraDepthTexture`. Required for any depth-based cloud feature. |
+| `VC_DENOISE` | Off | Enables **temporal reprojection denoising** for single-sample cloud lighting and transmittance before they are combined with camera color. An accumulation factor of 0.01 or higher enables the per-camera ping-pong history. |
+| `VC_DEPTH` | Off | Enables **depth** handling: reading the camera depth texture, outputting the clouds average depth to the global `_VolumetricCloudsDepthTexture`, and (when *Output To Scene Depth* is on) writing the clouds depth back into `_CameraDepthTexture`. Local-cloud MSAA uses its own internal depth. |
 | `VC_AMBIENT` | Off | Enables the dynamic 16x16 ambient cubemap path used when the Volumetric Clouds or Cloud Layer renderer feature's ambient mode is **Dynamic**. |
 | `OPTIMISATION` | Off | Enables performance optimizations: `[BurstCompile]` on math jobs (when Burst is present), `NativeArray`/`GetRawTextureData` instead of managed `Color[]` arrays, and `AggressiveInlining` on hot helpers. |
 | `_CONST_EARTH_RADIUS` | Off | Treats the Earth radius as a compile-time `const` (skipping the per-material `_EarthRadius` property lookup) and marks the dependent functions `static`. Use only when the Earth radius is always the default value; disable it when the radius can be changed at runtime (e.g. via Physically Based Sky). |
